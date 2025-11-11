@@ -1,9 +1,10 @@
 npm init -y
-npm install express mongoose dotenv joi cors
+npm i express mongoose multer express-validator dotenv cors helmet morgan
 npm install --save-dev nodemon
 
-npm run seed
-npm run dev
+
+npm server.js
+
 
 api 
 Base URL: http://localhost:5000/api

@@ -1,79 +1,113 @@
-const Joi = require('joi');
+// controllers/playerController.js
 const Player = require('../models/Player');
-const State = require('../models/State');
+const { body, validationResult } = require('express-validator');
+const fs = require('fs');
+const path = require('path');
 
-// Allowed roles (you can expand)
-const ALLOWED_ROLES = ['Batsman','Bowler','Allrounder','Wicketkeeper','Goalkeeper','Defender','Midfielder','Striker','Select']; // 'Select' included to match UI
+// validation function used inside controller
+const validateInput = async (data) => {
+  // minimal server-side checks (you can expand)
+  if (!data.fullName) return 'Full name required';
+  if (!data.mobileNumber) return 'Mobile number required';
+  if (!/^\d{10}$/.test(data.mobileNumber)) return 'Mobile number must be 10 digits';
+  if (!data.email) return 'Email required';
+  if (!data.dob) return 'DOB required';
+  if (!data.primaryRole) return 'Primary playing role required';
+  if (!data.battingStyle) return 'Batting style required';
+  if (!data.state) return 'State required';
+  if (!data.city) return 'City required';
+  if (!data.preferredTrialCity) return 'Preferred trial city required';
+  return null;
+};
 
-// Validation schema
-const playerSchema = Joi.object({
-  fullName: Joi.string().min(2).max(100).required(),
-  mobile: Joi.string().pattern(/^[0-9]{7,15}$/).required(),
-  email: Joi.string().email().allow('', null),
-  dob: Joi.date().less('now').required(),
-  address: Joi.string().allow('', null),
-  pincode: Joi.string().pattern(/^[0-9]{4,10}$/).allow('', null),
-  playerRole: Joi.string().valid(...ALLOWED_ROLES).required(),
-  state: Joi.string().required(),
-  city: Joi.string().required(),
-  passedTrial: Joi.boolean().optional(),
-  // To enforce individual-only registrations we simply do not accept group fields.
-});
-
-exports.registerPlayer = async (req, res) => {
+exports.createPlayer = async (req, res) => {
   try {
-    // validate payload
-    const { error, value } = playerSchema.validate(req.body, { convert: true, abortEarly: false });
-    if (error) {
-      return res.status(400).json({ message: 'Validation failed', details: error.details.map(d => d.message) });
+    const payload = req.body;
+
+    // files
+    const profileFile = req.files && req.files.profilePhoto && req.files.profilePhoto[0];
+    const aadharFile = req.files && req.files.aadharCopy && req.files.aadharCopy[0];
+
+    // Validate data
+    const err = await validateInput(payload);
+    if (err) {
+      // delete uploaded files if present (cleanup)
+      if (profileFile) fs.unlinkSync(profileFile.path);
+      if (aadharFile) fs.unlinkSync(aadharFile.path);
+      return res.status(400).json({ success: false, message: err });
     }
 
-    const { fullName, mobile, email, dob, address, pincode, playerRole, state, city, passedTrial } = value;
-
-    // ensure state & city exist
-    const st = await State.findOne({ name: state }).lean();
-    if (!st) return res.status(400).json({ message: 'Invalid state' });
-
-    const cityObj = st.cities.find(c => c.name.toLowerCase() === city.toLowerCase());
-    if (!cityObj) return res.status(400).json({ message: 'Invalid city for selected state' });
-
-    // If player passedTrial is true, ensure city is a trial center (per your requirement)
-    if (passedTrial === true && !cityObj.isTrialCenter) {
-      return res.status(400).json({ message: 'City is not a trial center. PassedTrial players must select a trial city.' });
+    // enforce individuals only: mobile unique check
+    const existing = await Player.findOne({ mobileNumber: payload.mobileNumber });
+    if (existing) {
+      if (profileFile) fs.unlinkSync(profileFile.path);
+      if (aadharFile) fs.unlinkSync(aadharFile.path);
+      return res.status(409).json({ success: false, message: 'A player with this mobile number already exists' });
     }
 
-    // If player did not pass trial, we allow any city (business rule can be adjusted)
-    // Prevent group registrations: check there aren't group fields (we don't accept them)
-    if (req.body.groupMembers) {
-      return res.status(400).json({ message: 'Group registrations are not allowed. Only individual players may register.' });
+    // parse DOB (expected yyyy-mm-dd or dd-mm-yyyy)
+    let dob = new Date(payload.dob);
+    if (isNaN(dob.getTime())) {
+      // try dd-mm-yyyy
+      const parts = (payload.dob || '').split('-');
+      if (parts.length === 3) {
+        const [d, m, y] = parts;
+        dob = new Date(`${y}-${m}-${d}`);
+      }
     }
 
-    // Unique mobile check
-    const exists = await Player.findOne({ mobile });
-    if (exists) {
-      return res.status(409).json({ message: 'A player with this mobile already exists.' });
-    }
+    const playerData = {
+      fullName: payload.fullName,
+      mobileNumber: payload.mobileNumber,
+      email: payload.email,
+      dob,
+      primaryRole: payload.primaryRole,
+      battingStyle: payload.battingStyle,
+      bowlingStyle: payload.bowlingStyle || '',
+      state: payload.state,
+      city: payload.city,
+      preferredTrialCity: payload.preferredTrialCity,
+      registrationFee: 749
+    };
 
-    // create player
-    const player = new Player({
-      fullName, mobile, email, dob, address, pincode, playerRole, state: st.name, city: cityObj.name, passedTrial: !!passedTrial
-    });
+    if (profileFile) playerData.profilePhotoPath = `/uploads/${path.basename(profileFile.path)}`;
+    if (aadharFile) playerData.aadharCopyPath = `/uploads/${path.basename(aadharFile.path)}`;
 
+    const player = new Player(playerData);
     await player.save();
-    return res.status(201).json({ message: 'Player registered successfully', playerId: player._id });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Server error' });
+
+    res.status(201).json({ success: true, player });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ success: false, message: 'Server error', error: e.message });
   }
 };
 
-// optional: get players (for admin)
-exports.listPlayers = async (req, res) => {
+exports.getPlayer = async (req, res) => {
   try {
-    const players = await Player.find({}, '-__v').lean();
-    res.json(players);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Server error' });
+    const player = await Player.findById(req.params.id).lean();
+    if (!player) return res.status(404).json({ success: false, message: 'Player not found' });
+    res.json({ success: true, player });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ success: false, message: 'Server error' });
+  }
+};
+
+exports.setPassed = async (req, res) => {
+  try {
+    const id = req.params.id;
+    const player = await Player.findById(id);
+    if (!player) return res.status(404).json({ success: false, message: 'Player not found' });
+
+    // Toggle or set passed status based on body
+    const passed = req.body.passed === true || req.body.passed === 'true';
+    player.passedTrials = !!passed;
+    await player.save();
+
+    res.json({ success: true, player });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ success: false, message: 'Server error' });
   }
 };
